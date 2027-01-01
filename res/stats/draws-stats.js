@@ -22,7 +22,7 @@
 
   let serverActive = false, generation = -1, cachedGen = -1, loading = false;
   let payload = null, filterCategory = "all", includeCalendar = false;
-  let subView = "boards", groupByServant = false, includePermanent = false, showNameOnPoster = true, selectedBoardYear = null;
+  let subView = "boards", groupByServant = true, includePermanent = false, showNameOnPoster = true, selectedBoardYear = null;
   let bagDeductions = new Map();
   let filterKind = "all", filterYear = "all", filterSort = "default", filterQuery = "", bagQuery = "", recordPage = 1;
   let posterCanvas = null, posterUrl = "";
