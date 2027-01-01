@@ -1,4 +1,7 @@
+import 'dart:math' as math;
+
 import 'package:cupertino_ui/cupertino_ui.dart';
+import 'package:fl_chart/fl_chart.dart';
 
 import 'package:chaldea/app/api/atlas.dart';
 import 'package:chaldea/app/app.dart';
@@ -7,10 +10,12 @@ import 'package:chaldea/app/modules/common/filter_group.dart';
 import 'package:chaldea/generated/l10n.dart';
 import 'package:chaldea/models/gamedata/mst_data.dart';
 import 'package:chaldea/models/models.dart';
+import 'package:chaldea/packages/language.dart';
 import 'package:chaldea/utils/utils.dart';
 import 'package:chaldea/widgets/widgets.dart';
 
 import '../../summon/gacha/gacha_banner.dart';
+import 'gacha_pull_chart_data.dart';
 
 class SniffGachaHistory extends StatefulWidget {
   final List<UserServantEntity> userSvt;
@@ -125,6 +130,8 @@ class _SniffGachaHistoryState extends State<SniffGachaHistory> {
     }).toList();
 
     final totalSummonCount = Maths.sum(records.where((e) => !shouldIgnore(e)).map((e) => e.num));
+    final pullChartData = _buildPullChartData();
+    final pullChartYears = pullChartData.years;
     final allUserSvts = [...widget.userSvt, ...widget.userSvtStorage];
 
     final curAnonymous = widget.userItems.firstWhereOrNull((e) => e.itemId == Items.svtAnonymousId)?.num ?? 0;
@@ -237,6 +244,69 @@ class _SniffGachaHistoryState extends State<SniffGachaHistory> {
                   }),
                 ],
               ),
+              if (totalSummonCount > 0)
+                TileGroup(
+                  header: Language.isZH ? '总抽卡次数（月度）' : 'Total pulls by month',
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 8, 12, 16),
+                      child: pullChartData.monthlyCounts.isEmpty
+                          ? Text(Language.isZH ? '暂无可确定日期的抽卡记录' : 'No dated pull records available')
+                          : _buildPullBarChart(
+                              pullChartData.allTimePoints,
+                              chartId: 'all-time',
+                              showYearMonthLabels: true,
+                            ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                      child: Text(
+                        Language.isZH
+                            ? '不含友情召唤。登录包仅提供每池累计抽数，按记录创建日期归入月份；缺少日期的 '
+                                  '${pullChartData.estimatedDateRecords} 条记录按开池日期估算。'
+                                  '跨月、跨年及常驻池无法还原实际逐抽时间。日期按区服时区计算。'
+                                  '\n图内 ${pullChartData.datedPullCount} 抽；无法确定日期的 '
+                                  '${pullChartData.undatedRecords} 条记录（${pullChartData.undatedPullCount} 抽）未计入图表。'
+                                  '\n时间从左到右，左右滑动查看；点击柱形查看抽数。'
+                            : 'Friend-point summons are excluded. Each banner’s cumulative count is assigned to its '
+                                  'record creation month; ${pullChartData.estimatedDateRecords} records without that date '
+                                  'use the banner opening date. Individual pull times, including those for banners '
+                                  'spanning months or years and permanent banners, cannot be reconstructed. '
+                                  'Dates use the game region’s time zone.'
+                                  '\nChart: ${pullChartData.datedPullCount} pulls; '
+                                  '${pullChartData.undatedRecords} undated records '
+                                  '(${pullChartData.undatedPullCount} pulls) are omitted.'
+                                  '\nTime runs left to right. Scroll horizontally; tap a bar for its count.',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                  ],
+                ),
+              if (pullChartYears.isNotEmpty)
+                TileGroup(
+                  header: Language.isZH ? '按年度（月度明细）' : 'Monthly pulls by year',
+                  children: [
+                    for (final year in pullChartYears)
+                      ExpansionTile(
+                        key: PageStorageKey('gacha-pulls-$year'),
+                        initiallyExpanded: year == pullChartYears.last,
+                        title: Text(year.toString()),
+                        subtitle: Text(
+                          '${Maths.sum(pullChartData.pointsForYear(year).map((point) => point.count))} ${S.current.summon_pull_unit}',
+                        ),
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
+                            child: _buildPullBarChart(
+                              pullChartData.pointsForYear(year),
+                              chartId: 'year-$year',
+                              showYearMonthLabels: false,
+                            ),
+                          ),
+                        ],
+                      ),
+                  ],
+                ),
               TileGroup(
                 children: [
                   ListTile(
@@ -284,6 +354,123 @@ class _SniffGachaHistoryState extends State<SniffGachaHistory> {
             itemCount: shownRecords.length,
           ),
         ],
+      ),
+    );
+  }
+
+  GachaPullChartData _buildPullChartData() => GachaPullChartData.fromRecords(
+    records.map(
+      (record) => (
+        count: record.num,
+        createdAt: record.createdAt,
+        openedAt: gachas[record.gachaId]?.openedAt,
+        isFriendPoint: shouldIgnore(record),
+      ),
+    ),
+    dateForTimestamp: widget.region.getDateTimeByOffset,
+  );
+
+  Widget _buildPullBarChart(List<GachaPullPoint> points, {required String chartId, required bool showYearMonthLabels}) {
+    if (points.isEmpty) return const SizedBox.shrink();
+
+    var maxCount = 0;
+    for (final point in points) {
+      if (point.count > maxCount) maxCount = point.count;
+    }
+    final maxY = math.max(5, ((maxCount + 4) ~/ 5) * 5).toDouble();
+    final yInterval = math.max(1, (maxY / 4).ceil()).toDouble();
+    final colorScheme = Theme.of(context).colorScheme;
+    final textStyle = Theme.of(context).textTheme.bodySmall?.copyWith(fontSize: 10);
+
+    return Directionality(
+      textDirection: TextDirection.ltr,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final minWidth = constraints.maxWidth.isFinite ? constraints.maxWidth : 360.0;
+          final chartWidth = math.max(minWidth, points.length * 36.0).toDouble();
+          return SingleChildScrollView(
+            // Keep scroll offsets separate from the ancestor ExpansionTile's bool state.
+            key: PageStorageKey<String>('gacha-pull-chart-scroll-$chartId'),
+            scrollDirection: Axis.horizontal,
+            child: SizedBox(
+              width: chartWidth,
+              height: 220,
+              child: BarChart(
+                BarChartData(
+                  minY: 0,
+                  maxY: maxY,
+                  alignment: BarChartAlignment.spaceAround,
+                  barGroups: [
+                    for (final (index, point) in points.indexed)
+                      BarChartGroupData(
+                        x: index,
+                        barRods: [
+                          BarChartRodData(
+                            toY: point.count.toDouble(),
+                            color: colorScheme.primary,
+                            width: points.length > 12 ? 10 : 16,
+                            borderRadius: BorderRadius.circular(3),
+                          ),
+                        ],
+                      ),
+                  ],
+                  gridData: FlGridData(show: false),
+                  borderData: FlBorderData(show: false),
+                  titlesData: FlTitlesData(
+                    topTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)),
+                    rightTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)),
+                    leftTitles: AxisTitles(
+                      sideTitles: SideTitles(
+                        showTitles: true,
+                        reservedSize: 38,
+                        interval: yInterval,
+                        getTitlesWidget: (value, meta) => SideTitleWidget(
+                          meta: meta,
+                          child: Text(value.round().toString(), style: textStyle),
+                        ),
+                      ),
+                    ),
+                    bottomTitles: AxisTitles(
+                      sideTitles: SideTitles(
+                        showTitles: true,
+                        reservedSize: 32,
+                        getTitlesWidget: (value, meta) {
+                          final index = value.round();
+                          if (value != index.toDouble() || index < 0 || index >= points.length) {
+                            return const SizedBox.shrink();
+                          }
+                          if (showYearMonthLabels && points.length > 18 && index % 3 != 0) {
+                            return const SizedBox.shrink();
+                          }
+                          final point = points[index];
+                          final month = point.month.toString().padLeft(2, '0');
+                          final label = showYearMonthLabels ? '${point.year.toString().substring(2)}/$month' : month;
+                          return SideTitleWidget(
+                            meta: meta,
+                            child: Text(label, style: textStyle),
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                  barTouchData: BarTouchData(
+                    touchTooltipData: BarTouchTooltipData(
+                      getTooltipColor: (_) => colorScheme.surfaceContainerHighest,
+                      getTooltipItem: (group, groupIndex, rod, rodIndex) {
+                        final point = points[groupIndex];
+                        final period = '${point.year}-${point.month.toString().padLeft(2, '0')}';
+                        return BarTooltipItem(
+                          '$period\n${point.count} ${S.current.summon_pull_unit}',
+                          TextStyle(color: colorScheme.onSurface, fontWeight: FontWeight.w600),
+                        );
+                      },
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
       ),
     );
   }

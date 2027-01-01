@@ -35,7 +35,11 @@ class ImportHttpPage extends StatefulWidget {
   final MasterDataManager? mstData;
   final Region? region;
 
-  ImportHttpPage({super.key, this.toploginText, this.mstData, this.region})
+  /// 来自 `SniffInbox`（模块自动送进来的登录包）：
+  /// 解析完直接导入，跳过确认框，导入完成后自动退回。
+  final bool autoImport;
+
+  ImportHttpPage({super.key, this.toploginText, this.mstData, this.region, this.autoImport = false})
     : assert(toploginText == null || mstData == null);
 
   @override
@@ -108,6 +112,13 @@ class ImportHttpPageState extends State<ImportHttpPage> {
       }
     } catch (e, s) {
       logger.e('init http packages cache failed', e, s);
+    }
+    if (widget.autoImport && mounted) {
+      // 等这一帧画完再导：build 里要先算出 mstData 才能渲染统计，
+      // 提前调用会让用户看到一屏空白。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) didImportData(auto: true);
+      });
     }
   }
 
@@ -837,17 +848,27 @@ class ImportHttpPageState extends State<ImportHttpPage> {
     }
   }
 
-  void didImportData() async {
+  void didImportData({bool auto = false}) async {
     final user = db.curUser;
     final data = mstData;
     final userGame = data?.user;
     if (data == null || userGame == null) {
       EasyLoading.showError('No user data found.\nIs it valid?');
+      if (auto && mounted) Navigator.of(context).maybePop();
       return;
     }
-    final region = await _ensureRegion();
-    if (region == null || !mounted || !identical(data, mstData) || !identical(user, db.curUser)) return;
+    // 自动导入不弹区服选择框：抓包内容已能推断区服；推断不出来就放弃。
+    final region = auto ? _region : await _ensureRegion();
+    if (region == null || !mounted || !identical(data, mstData) || !identical(user, db.curUser)) {
+      if (auto && mounted) Navigator.of(context).maybePop();
+      return;
+    }
     if (user.region != region) {
+      if (auto) {
+        logger.w('sniff inbox: 区服不一致（当前 ${user.region.localName}，抓包 ${region.localName}），跳过自动导入');
+        if (mounted) Navigator.of(context).maybePop();
+        return;
+      }
       await SimpleConfirmDialog(
         title: Text(S.current.warning),
         content: Text(
@@ -860,7 +881,14 @@ class ImportHttpPageState extends State<ImportHttpPage> {
       return;
     }
     final lastImportDifferent = user.lastImportId != null && user.lastImportId != userGame.friendCode;
-    if (lastImportDifferent) {
+    if (auto) {
+      // 自动导入不弹框：模块只会在游戏登录成功后才送数据，这条链路上没人
+      // 点得动确认框。账号真的换了也照导，只留一条日志——
+      // lastImportId 本来就是为了记录这件事。
+      if (lastImportDifferent) {
+        logger.w('sniff inbox: 导入账号切换 ${user.lastImportId} -> ${userGame.friendCode}');
+      }
+    } else if (lastImportDifferent) {
       final diffConfirm = await ConfirmSliderDialog(
         title: Text(S.current.warning),
         content: Text(
@@ -1000,6 +1028,10 @@ class ImportHttpPageState extends State<ImportHttpPage> {
     db.itemCenter.init();
     await db.saveUserData();
     EasyLoading.showSuccess(S.current.success);
+    if (auto && mounted) {
+      // 自动导入不需要停在这一页看统计；成功提示是 overlay，退回后照样显示。
+      Navigator.of(context).maybePop();
+    }
   }
 
   void importResponseBody() async {

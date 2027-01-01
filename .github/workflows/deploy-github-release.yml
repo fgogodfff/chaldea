@@ -104,17 +104,95 @@ jobs:
 
       - name: Configure Keystore for Android
         if: matrix.target == 'android'
+        shell: bash
         run: |
+          set -euo pipefail
           # Missing keystore secrets (e.g. in forks) fall back to debug signing.
-          if [[ -z "$PLAY_STORE_UPLOAD_KEY" ]]; then
+          if [[ -z "${PLAY_STORE_UPLOAD_KEY:-}" ]]; then
             echo "No keystore secrets, using debug signing."
             exit 0
           fi
-          echo "$PLAY_STORE_UPLOAD_KEY" | base64 --decode > app/upload-keystore.jks
-          echo "storeFile=upload-keystore.jks" >> key.properties
-          echo "keyAlias=$KEYSTORE_KEY_ALIAS" >> key.properties
-          echo "storePassword=$KEYSTORE_STORE_PASSWORD" >> key.properties
-          echo "keyPassword=$KEYSTORE_KEY_PASSWORD" >> key.properties
+          echo "keystore step: build 4 (per-candidate diagnostics + secret fallback)"
+          # 本地 build/keystore/upload-keystore.b64 恒为 3456 字符；换密钥要同步改这里。
+          EXPECTED_LEN=3456
+          KEY_B64="$(printf '%s' "$PLAY_STORE_UPLOAD_KEY" | tr -d ' \t\r\n')"
+          KEY_LEN="${#KEY_B64}"
+          echo "keystore secret: raw=${#PLAY_STORE_UPLOAD_KEY} chars, cleaned=${KEY_LEN} chars, expected ${EXPECTED_LEN}"
+          echo "head=${KEY_B64:0:16} tail=${KEY_B64:${KEY_LEN}-16}"
+          echo "sha256=$(printf '%s' "$KEY_B64" | sha256sum | cut -d' ' -f1)"
+          echo "toolchain: keytool=$(command -v keytool || echo MISSING) base64=$(command -v base64 || echo MISSING)"
+
+          # 从 PLAY_STORE_UPLOAD_KEY 的原始文本里抠出其它变量的值（整份文件被误粘时的兜底）。
+          # 四个赋值语句首尾相连，所以按变量名切：先砍掉 "NAME=" 之前，再砍掉下一个 "NAME=" 之后。
+          pick() {
+            printf '%s' "$KEY_B64" | sed -E "s/.*$1=//" \
+              | sed -E 's/(PLAY_STORE_UPLOAD_KEY|KEYSTORE_KEY_ALIAS|KEYSTORE_KEY_PASSWORD|KEYSTORE_STORE_PASSWORD)=.*//' \
+              | tr -d ' \t\r\n'
+          }
+          [ -n "${KEYSTORE_KEY_ALIAS:-}" ] || KEYSTORE_KEY_ALIAS="$(pick KEYSTORE_KEY_ALIAS)"
+          [ -n "${KEYSTORE_STORE_PASSWORD:-}" ] || KEYSTORE_STORE_PASSWORD="$(pick KEYSTORE_STORE_PASSWORD)"
+          [ -n "${KEYSTORE_KEY_PASSWORD:-}" ] || KEYSTORE_KEY_PASSWORD="$(pick KEYSTORE_KEY_PASSWORD)"
+          [ -n "${KEYSTORE_KEY_ALIAS:-}" ] || { KEYSTORE_KEY_ALIAS=upload; echo "::warning::alias 未设置，回退为 upload"; }
+          echo "secrets: alias='${KEYSTORE_KEY_ALIAS}' store_pw_len=${#KEYSTORE_STORE_PASSWORD} key_pw_len=${#KEYSTORE_KEY_PASSWORD}"
+          if [ -z "${KEYSTORE_STORE_PASSWORD:-}" ]; then
+            echo "::error::KEYSTORE_STORE_PASSWORD 为空，且无法从 PLAY_STORE_UPLOAD_KEY 中解析出密码"
+            exit 1
+          fi
+
+          install_keystore() {
+            blob="$1"; label="$2"
+            if ! printf '%s' "$blob" | base64 --decode > app/upload-keystore.jks 2> decode.err; then
+              echo "  [$label] ${#blob} chars: base64 failed - $(head -1 decode.err)"
+              return 1
+            fi
+            size=$(wc -c < app/upload-keystore.jks)
+            if ! keytool -list -keystore app/upload-keystore.jks -storetype PKCS12 \
+              -storepass "$KEYSTORE_STORE_PASSWORD" > ks-info.txt 2>&1; then
+              echo "  [$label] ${#blob} chars -> ${size} bytes: keytool failed - $(head -2 ks-info.txt | tr '\n' ' ')"
+              return 1
+            fi
+            if ! grep -q "$KEYSTORE_KEY_ALIAS" ks-info.txt; then
+              echo "  [$label] ${#blob} chars -> ${size} bytes: keytool ok but alias '$KEYSTORE_KEY_ALIAS' absent"
+              return 1
+            fi
+            echo "  [$label] ${#blob} chars -> ${size} bytes: ok"
+            return 0
+          }
+
+          used=""; used_label=""
+          if install_keystore "$KEY_B64" raw; then
+            used="$KEY_B64"; used_label=raw
+          else
+            candidates=(); labels=()
+            if [ "$KEY_LEN" -gt "$EXPECTED_LEN" ]; then
+              candidates+=("${KEY_B64:0:$EXPECTED_LEN}"); labels+=("first-${EXPECTED_LEN}")
+              candidates+=("${KEY_B64:$(( KEY_LEN - EXPECTED_LEN )):$EXPECTED_LEN}"); labels+=("last-${EXPECTED_LEN}")
+            fi
+            # PKCS12 的 DER 头恒为 30 82 → base64 必以 MII 开头；base64 字母表里后续
+            # 字符会被贪婪匹配，所以还要再截一次到 EXPECTED_LEN。
+            CORE="$(printf '%s' "$KEY_B64" | grep -oE 'MII[A-Za-z0-9+/=]{200,}' | head -1 || true)"
+            if [ -n "$CORE" ] && [ "$CORE" != "$KEY_B64" ]; then
+              candidates+=("$CORE"); labels+=("mii-core")
+              candidates+=("${CORE:0:$EXPECTED_LEN}"); labels+=("mii-core-prefix")
+            fi
+            for i in "${!candidates[@]}"; do
+              if install_keystore "${candidates[$i]}" "${labels[$i]}"; then
+                used="${candidates[$i]}"; used_label="${labels[$i]}"; break
+              fi
+            done
+          fi
+
+          if [ -z "$used" ]; then
+            echo "::error::PLAY_STORE_UPLOAD_KEY 无法解出可用 keystore（cleaned=${KEY_LEN} 字符），逐候选结果见上"
+            exit 1
+          fi
+          if [ "$used_label" != raw ]; then
+            echo "::warning::用 ${used_label} 恢复出 keystore（secret 共 ${KEY_LEN} 字符）；建议把 PLAY_STORE_UPLOAD_KEY 改成只填 base64 那一行"
+          fi
+          rm -f decode.err ks-info.txt
+          printf 'storeFile=upload-keystore.jks\nkeyAlias=%s\nstorePassword=%s\nkeyPassword=%s\n' \
+            "$KEYSTORE_KEY_ALIAS" "$KEYSTORE_STORE_PASSWORD" "$KEYSTORE_KEY_PASSWORD" > key.properties
+          echo "keystore ok: $(wc -c < app/upload-keystore.jks) bytes, alias=$KEYSTORE_KEY_ALIAS"
         env:
           PLAY_STORE_UPLOAD_KEY: ${{ secrets.PLAY_STORE_UPLOAD_KEY }}
           KEYSTORE_KEY_ALIAS: ${{ secrets.KEYSTORE_KEY_ALIAS }}
