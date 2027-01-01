@@ -2,8 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
+
+import 'package:device_info_plus/device_info_plus.dart';
+import 'package:flutter_easyloading/flutter_easyloading.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:saver_gallery/saver_gallery.dart';
 
 import 'package:webview_flutter/webview_flutter.dart';
 
@@ -14,6 +20,7 @@ import 'package:chaldea/models/gamedata/mst_data.dart';
 import 'package:chaldea/models/models.dart';
 import 'package:chaldea/packages/language.dart';
 import 'package:chaldea/packages/logger.dart';
+import 'package:chaldea/packages/platform/platform.dart';
 import 'package:chaldea/utils/utils.dart';
 import 'package:chaldea/widgets/widgets.dart';
 
@@ -82,12 +89,35 @@ class _GachaDrawsPageState extends State<GachaDrawsPage> {
       return new Response(arr, {status: 200, headers: {"Content-Type": type}});
     });
   };
+  window.fgoDesktopSavePoster = function(dataUrl, fname) {
+    try {
+      var s = String(dataUrl || "");
+      var i = s.indexOf(",");
+      var b64 = i >= 0 ? s.slice(i + 1) : s;
+      var id = "poster-" + Date.now() + "-" + (++seq);
+      var size = 120000;
+      var name = String(fname || "fgo-draws-ranking.png");
+      if (!b64.length) {
+        window.ChaldeaStats.postMessage(JSON.stringify({type: "savePosterChunk", id: id, name: name, chunk: "", last: true}));
+      } else {
+        for (var p = 0; p < b64.length; p += size) {
+          window.ChaldeaStats.postMessage(JSON.stringify({
+            type: "savePosterChunk", id: id, name: name,
+            chunk: b64.slice(p, p + size), last: p + size >= b64.length
+          }));
+        }
+      }
+      return Promise.resolve(true);
+    } catch (e) { return Promise.reject(e); }
+  };
 })();
 ''';
 
   String? _html;
   WebViewController? _controller;
   Object? _error;
+  final BytesBuilder _posterBytes = BytesBuilder(copy: false);
+  String? _posterId;
 
   @override
   void initState() {
@@ -165,6 +195,72 @@ setTimeout(function(){
     }
     if (event case {'id': final int id, 'url': final String url}) {
       await _resolve(id, url);
+      return;
+    }
+    if (event case {
+      'type': 'savePosterChunk',
+      'id': final String id,
+      'name': final String name,
+      'chunk': final String chunk,
+      'last': final bool last,
+    }) {
+      await _onPosterChunk(id: id, name: name, chunk: chunk, last: last);
+    }
+  }
+
+  Future<void> _onPosterChunk({
+    required String id,
+    required String name,
+    required String chunk,
+    required bool last,
+  }) async {
+    if (_posterId != id) {
+      _posterId = id;
+      _posterBytes.clear();
+    }
+    try {
+      if (chunk.isNotEmpty) _posterBytes.add(base64Decode(chunk));
+    } catch (e, s) {
+      logger.e('decode draws poster chunk failed', e, s);
+      _posterId = null;
+      _posterBytes.clear();
+      return;
+    }
+    if (!last) return;
+    final bytes = _posterBytes.takeBytes();
+    _posterId = null;
+    if (bytes.isEmpty) return;
+    await _savePoster(bytes, name);
+  }
+
+  Future<void> _savePoster(Uint8List bytes, String name) async {
+    try {
+      final dot = name.lastIndexOf('.');
+      final now = DateTime.now();
+      String two(int v) => v.toString().padLeft(2, '0');
+      final stamp = '${now.year}${two(now.month)}${two(now.day)}-${two(now.hour)}${two(now.minute)}${two(now.second)}';
+      final ext = dot > 0 ? name.substring(dot) : '.png';
+      final stem = dot > 0 ? name.substring(0, dot) : name;
+      final fileName = '$stem-$stamp$ext';
+      if (PlatformU.isAndroid) {
+        final info = await DeviceInfoPlugin().androidInfo;
+        if (info.version.sdkInt < 29) {
+          final status = await Permission.storage.request();
+          if (!status.isGranted) {
+            EasyLoading.showError(S.current.failed);
+            return;
+          }
+        }
+      }
+      final result = await SaverGallery.saveImage(bytes, quality: 100, fileName: fileName, skipIfExists: false);
+      if (result.isSuccess) {
+        EasyLoading.showSuccess(Language.isZH ? '已保存到相册' : 'Saved to gallery');
+      } else {
+        EasyLoading.showError(result.errorMessage ?? S.current.failed);
+      }
+    } catch (e, s) {
+      logger.e('save draws poster failed', e, s);
+      EasyLoading.showError(S.current.failed);
     }
   }
 
