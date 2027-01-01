@@ -164,6 +164,7 @@ flutter:
     - res/img/md/
     - res/js/
     - res/web/
+    - res/stats/
     - CHANGELOG.md
     - LICENSE
     - README.md

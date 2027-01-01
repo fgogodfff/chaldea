@@ -16,6 +16,7 @@ import 'package:chaldea/widgets/widgets.dart';
 
 import '../../summon/gacha/gacha_banner.dart';
 import 'gacha_pull_chart_data.dart';
+import 'gacha_draws_page.dart';
 
 class SniffGachaHistory extends StatefulWidget {
   final List<UserServantEntity> userSvt;
@@ -158,6 +159,22 @@ class _SniffGachaHistoryState extends State<SniffGachaHistory> {
             },
             icon: const Icon(Icons.refresh),
             tooltip: S.current.refresh,
+          ),
+          IconButton(
+            tooltip: Language.isZH ? '抽卡统计与卡池记录' : 'Summon stats & gacha records',
+            icon: const Icon(Icons.leaderboard_outlined),
+            onPressed: () {
+              router.pushPage(
+                GachaDrawsPage(
+                  region: widget.region,
+                  records: records,
+                  gachas: gachas,
+                  userSvt: widget.userSvt,
+                  userSvtStorage: widget.userSvtStorage,
+                  userSvtCollection: widget.userSvtCollection,
+                ),
+              );
+            },
           ),
         ],
       ),
